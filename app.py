@@ -283,8 +283,8 @@ with tab1:
       .sort_values("عدد_الوحدات", ascending=False)
       .head(15)
   )
-  st.bar_chart(city_summary["متوسط_سعر_المتر"])
-  st.dataframe(city_summary.round(0), use_container_width=True)
+  st.bar_chart(city_summary["متوسط_سعر_المتر"], width="stretch")
+  st.dataframe(city_summary.round(0), width="stretch")
 
 with tab2:
   st.subheader("حاسبة التسعير الفوري وتقييم السعر العادل")
@@ -390,7 +390,7 @@ with tab3:
           .sort_values("الوحدات_المتاحة", ascending=False)
           .head(10)
       )
-      st.dataframe(recs.round(0), use_container_width=True)
+      st.dataframe(recs.round(0), width="stretch")
 
 with tab4:
   st.subheader("🤖 المستشار العقاري الذكي - SEDA")
