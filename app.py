@@ -4,6 +4,8 @@ from google import genai
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestRegressor
+from sklearn.metrics import r2_score
+from sklearn.model_selection import train_test_split
 import streamlit as st
 
 st.set_page_config(
@@ -51,7 +53,7 @@ with st.sidebar:
   st.title("🏠 SEDA Real Estate AI")
   st.markdown("**مشروع التخرج - مبادرة رواد مصر الرقمية (DEPI)**")
   st.divider()
-  st.markdown("• **Pricing Engine:** Fair Price & Price/Sqm")
+  st.markdown("• **Pricing Engine:** Random Forest + Market PPS")
   st.markdown("• **Smart Recommender:** Budget & Unit Filter")
   st.markdown("• **AI Advisor:** Egyptian Arabic Assistant")
   st.divider()
@@ -146,12 +148,17 @@ def train_pricing_model(data):
       columns=["City", "Type"],
       drop_first=False,
   )
-  model = RandomForestRegressor(n_estimators=80, random_state=42, n_jobs=-1)
-  model.fit(features, data["Price"])
-  return model, list(features.columns), data
+  X_train, X_test, y_train, y_test = train_test_split(
+      features, data["Price"], test_size=0.2, random_state=42
+  )
+  model = RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=-1)
+  model.fit(X_train, y_train)
+  r2 = float(r2_score(y_test, model.predict(X_test))) if len(X_test) >= 5 else None
+  metrics = {"r2": r2, "n_features": int(features.shape[1]), "n_rows": int(len(data))}
+  return model, list(features.columns), metrics
 
 
-model, feature_cols, train_df = train_pricing_model(df)
+model, feature_cols, model_metrics = train_pricing_model(df)
 
 
 def predict_fair_price(area, rooms, baths, city, prop_type):
@@ -167,6 +174,16 @@ def predict_fair_price(area, rooms, baths, city, prop_type):
       float(city_df["Price_Per_Sqm"].mean())
       if len(city_df) > 0
       else float(df["Price_Per_Sqm"].mean())
+  )
+  city_med_pps = (
+      float(city_df["Price_Per_Sqm"].median())
+      if len(city_df) > 0
+      else float(df["Price_Per_Sqm"].median())
+  )
+  city_avg_price = (
+      float(city_df["Price"].mean())
+      if len(city_df) > 0
+      else float(df["Price"].mean())
   )
 
   if model is not None and feature_cols is not None:
@@ -191,7 +208,16 @@ def predict_fair_price(area, rooms, baths, city, prop_type):
   fair_pps = fair_price / max(area, 1)
   low_bound = fair_price * 0.90
   high_bound = fair_price * 1.10
-  return fair_price, fair_pps, low_bound, high_bound, city_avg_pps
+  return (
+      fair_price,
+      fair_pps,
+      low_bound,
+      high_bound,
+      city_avg_pps,
+      city_med_pps,
+      city_avg_price,
+      int(len(city_df)),
+  )
 
 
 def get_gemini_client():
@@ -253,16 +279,19 @@ def ask_advisor(prompt_text):
       .agg(
           count=("Price", "count"),
           median_price=("Price", "median"),
+          mean_price=("Price", "mean"),
           median_pps=("Price_Per_Sqm", "median"),
+          min_price=("Price", "min"),
+          max_price=("Price", "max"),
       )
       .sort_values("count", ascending=False)
-      .head(12)
+      .head(15)
       .round(0)
       .to_dict(orient="index")
   )
   context = json.dumps(top_cities, ensure_ascii=False)
   full_prompt = (
-      f"إحصائيات السوق العقاري المصري (وسيط السعر ووسيط سعر المتر):\n{context}\n\n"
+      f"إحصائيات السوق العقاري المصري (العدد، وسيط السعر، متوسط السعر، وسيط سعر المتر، الحد الأدنى والأقصى):\n{context}\n\n"
       f"سؤال العميل: {prompt_text}"
   )
 
@@ -306,22 +335,30 @@ tab1, tab2, tab3, tab4 = st.tabs([
 with tab1:
   c1, c2, c3, c4 = st.columns(4)
   c1.metric("عدد الوحدات المحللة", f"{len(df):,}")
-  c2.metric("عدد المناطق", f"{df['City'].nunique():,}")
+  c2.metric("وسيط سعر المتر (Market)", f"{df['Price_Per_Sqm'].median():,.0f} EGP/m²")
   c3.metric("متوسط سعر المتر", f"{df['Price_Per_Sqm'].mean():,.0f} EGP/m²")
   c4.metric("متوسط سعر الوحدة", f"{df['Price'].mean():,.0f} EGP")
 
-  st.subheader("أبرز المناطق حسب عدد الوحدات ومتوسط سعر المتر")
+  if model_metrics:
+    r2_val = f"{model_metrics['r2']:.2f}" if model_metrics["r2"] is not None else "غير متاح"
+    st.caption(
+        f"نموذج التسعير: Random Forest Regressor | عدد الميزات (Features): "
+        f"{model_metrics['n_features']} | معامل التحديد (R²): {r2_val}"
+    )
+
+  st.subheader("أبرز المناطق حسب عدد الوحدات ومتوسط/وسيط سعر المتر")
   city_summary = (
       df.groupby("City")
       .agg(
           عدد_الوحدات=("Price", "count"),
+          وسيط_سعر_المتر=("Price_Per_Sqm", "median"),
           متوسط_سعر_المتر=("Price_Per_Sqm", "mean"),
           متوسط_السعر=("Price", "mean"),
       )
       .sort_values("عدد_الوحدات", ascending=False)
       .head(15)
   )
-  st.bar_chart(city_summary["متوسط_سعر_المتر"], width="stretch")
+  st.bar_chart(city_summary[["وسيط_سعر_المتر", "متوسط_سعر_المتر"]], width="stretch")
   st.dataframe(city_summary.round(0), width="stretch")
 
 with tab2:
@@ -359,10 +396,17 @@ with tab2:
   if st.button(
       "احسب السعر العادل وقيم الصفقة", type="primary", width="stretch"
   ):
-    fair_p, fair_pps, low_p, high_p, city_avg_pps = predict_fair_price(
-        area, rooms, baths, city, prop_type
-    )
-    pps_diff = ((fair_pps - city_avg_pps) / max(city_avg_pps, 1)) * 100
+    (
+        fair_p,
+        fair_pps,
+        low_p,
+        high_p,
+        city_avg_pps,
+        city_med_pps,
+        city_avg_price,
+        city_count,
+    ) = predict_fair_price(area, rooms, baths, city, prop_type)
+    pps_diff = ((fair_pps - city_med_pps) / max(city_med_pps, 1)) * 100
 
     st.divider()
     m1, m2, m3, m4 = st.columns(4)
@@ -370,10 +414,47 @@ with tab2:
     m2.metric(
         "سعر المتر العادل",
         f"{fair_pps:,.0f} EGP/m²",
-        delta=f"{pps_diff:+.1f}% عن متوسط المنطقة",
+        delta=f"{pps_diff:+.1f}% عن وسيط المنطقة",
     )
-    m3.metric("متوسط متر المنطقة", f"{city_avg_pps:,.0f} EGP/m²")
+    m3.metric("وسيط متر المنطقة", f"{city_med_pps:,.0f} EGP/m²")
     m4.metric("النطاق السعري العادل", f"{low_p/1e6:.2f}M - {high_p/1e6:.2f}M")
+
+    st.markdown("#### 🔍 مقارنة سعر المتر والسعر الإجمالي")
+    market_avg_pps = float(df["Price_Per_Sqm"].mean())
+    market_med_pps = float(df["Price_Per_Sqm"].median())
+    comp_df = pd.DataFrame(
+        {
+            "المستوى": [
+                "الوحدة المحسوبة (المتوقع)",
+                f"المنطقة ({city}) - المتوسط",
+                f"المنطقة ({city}) - الوسيط",
+                "السوق العام - المتوسط",
+                "السوق العام - الوسيط",
+            ],
+            "سعر المتر (EGP/m²)": [
+                round(fair_pps, 0),
+                round(city_avg_pps, 0),
+                round(city_med_pps, 0),
+                round(market_avg_pps, 0),
+                round(market_med_pps, 0),
+            ],
+            "السعر التقديري للمساحة (EGP)": [
+                round(fair_p, 0),
+                round(city_avg_pps * area, 0),
+                round(city_med_pps * area, 0),
+                round(market_avg_pps * area, 0),
+                round(market_med_pps * area, 0),
+            ],
+            "وحدات مسجلة في المنطقة": [
+                city_count,
+                city_count,
+                city_count,
+                len(df),
+                len(df),
+            ],
+        }
+    )
+    st.dataframe(comp_df, width="stretch", hide_index=True)
 
     if asking_price > 0:
       diff_pct = ((asking_price - fair_p) / fair_p) * 100
@@ -396,7 +477,7 @@ with tab2:
 with tab3:
   st.subheader("اكتشف أفضل المناطق والصفقات المناسبة لميزانيتك")
   rec_type_opts = ["الكل"] + safe_options(df["Type"])
-  b_col1, b_col2, b_col3 = st.columns(3)
+  b_col1, b_col2, b_col3, b_col4 = st.columns(4)
   budget = b_col1.number_input(
       "الميزانية المتاحة (جنيه)",
       min_value=200000,
@@ -409,6 +490,10 @@ with tab3:
   )
   min_area = b_col3.number_input(
       "الحد الأدنى للمساحة (م²)", min_value=20, max_value=1000, value=90, step=10
+  )
+  sort_by = b_col4.selectbox(
+      "ترتيب الترشيحات حسب",
+      ["الأكثر وحدات متاحة", "الأقل في متوسط سعر المتر"],
   )
 
   if st.button(
@@ -426,17 +511,21 @@ with tab3:
           " تقليل الحد الأدنى للمساحة."
       )
     else:
-      recs = (
-          filtered.groupby("City")
-          .agg(
-              الوحدات_المتاحة=("Price", "count"),
-              متوسط_السعر=("Price", "mean"),
-              متوسط_المساحة=("Area", "mean"),
-              متوسط_سعر_المتر=("Price_Per_Sqm", "mean"),
-          )
-          .sort_values("الوحدات_المتاحة", ascending=False)
-          .head(10)
+      market_avg_pps = float(df["Price_Per_Sqm"].mean())
+      recs = filtered.groupby("City").agg(
+          الوحدات_المتاحة=("Price", "count"),
+          متوسط_السعر=("Price", "mean"),
+          متوسط_المساحة=("Area", "mean"),
+          متوسط_سعر_المتر=("Price_Per_Sqm", "mean"),
       )
+      recs["الفرق_عن_متوسط_السوق_%"] = (
+          (recs["متوسط_سعر_المتر"] - market_avg_pps) / max(market_avg_pps, 1)
+      ) * 100
+
+      if sort_by == "الأقل في متوسط سعر المتر":
+        recs = recs.sort_values("متوسط_سعر_المتر", ascending=True).head(10)
+      else:
+        recs = recs.sort_values("الوحدات_المتاحة", ascending=False).head(10)
 
       st.markdown("### 🏆 أبرز 3 ترشيحات لميزانيتك")
       top3 = recs.head(3)
@@ -450,16 +539,23 @@ with tab3:
                 <p>🏢 <b>الوحدات المتاحة:</b> {int(row_data['الوحدات_المتاحة']):,} وحدة</p>
                 <p>💰 <b>متوسط السعر:</b> {row_data['متوسط_السعر']:,.0f} EGP</p>
                 <p>📐 <b>متوسط المساحة:</b> {row_data['متوسط_المساحة']:,.0f} م²</p>
-                <p>📊 <b>سعر المتر:</b> {row_data['متوسط_سعر_المتر']:,.0f} EGP/m²</p>
+                <p>📊 <b>سعر المتر:</b> {row_data['متوسط_سعر_المتر']:,.0f} EGP/m² ({row_data['الفرق_عن_متوسط_السوق_%']:+.1f}%)</p>
               </div>
               """,
               unsafe_allow_html=True,
           )
 
       st.markdown("### 📋 جدول المقارنة التفصيلي")
-      st.dataframe(recs.round(0), width="stretch")
+      display_recs = recs.copy()
+      display_recs["متوسط_السعر"] = display_recs["متوسط_السعر"].round(0)
+      display_recs["متوسط_المساحة"] = display_recs["متوسط_المساحة"].round(0)
+      display_recs["متوسط_سعر_المتر"] = display_recs["متوسط_سعر_المتر"].round(0)
+      display_recs["الفرق_عن_متوسط_السوق_%"] = display_recs[
+          "الفرق_عن_متوسط_السوق_%"
+      ].round(1)
+      st.dataframe(display_recs, width="stretch")
 
-      csv_bytes = recs.round(0).to_csv().encode("utf-8-sig")
+      csv_bytes = display_recs.to_csv().encode("utf-8-sig")
       st.download_button(
           label="📥 تحميل الترشيحات بصيغة CSV",
           data=csv_bytes,
