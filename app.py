@@ -1,83 +1,388 @@
-
-import os
 import json
-import pandas as pd
-import streamlit as st
+import os
+import time
 from google import genai
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import RandomForestRegressor
+import streamlit as st
 
-st.set_page_config(page_title="المستشار العقاري الذكي - مصر", page_icon="🏠", layout="wide")
+st.set_page_config(
+    page_title="منصة التسعير والترشيحات والاستشارات العقارية الذكية EG",
+    page_icon="🏠",
+    layout="wide",
+)
 
-# القائمة الجانبية (Sidebar) زي الصورة بالظبط
+# --- Sidebar ---
 with st.sidebar:
-    st.title("🏠 SEDA Real Estate AI")
-    st.markdown("**مشروع التخرج - مبادرة رواد مصر الرقمية (DEPI)**")
-    st.divider()
-    st.markdown("• **Data Engine:** Cleaned Egyptian Real Estate Dataset")
-    st.markdown("• **Pricing Benchmark:** Median Price/Sqm & Fair Range")
-    st.markdown("• **AI Advisor:** Gemini Egyptian Arabic Assistant")
-    st.divider()
-    if st.button("🗑️ مسح المحادثة"):
-        st.session_state.messages = []
-        st.rerun()
+  st.title("🏠 SEDA Real Estate AI")
+  st.markdown("**مشروع التخرج - مبادرة رواد مصر الرقمية (DEPI)**")
+  st.divider()
+  st.markdown("• **Pricing Engine:** Fair Price & Price/Sqm")
+  st.markdown("• **Smart Recommender:** Budget & Unit Filter")
+  st.markdown("• **AI Advisor:** Egyptian Arabic Assistant")
+  st.divider()
+  if st.button("🗑️ مسح سجل الشات"):
+    st.session_state.messages = []
+    st.rerun()
 
-# تحميل البيانات وتنظيفها (مع التخزين المؤقت للسرعة)
+
+def find_col(df, candidates):
+  lower_map = {c.lower().strip(): c for c in df.columns}
+  for cand in candidates:
+    if cand.lower().strip() in lower_map:
+      return lower_map[cand.lower().strip()]
+  for c in df.columns:
+    for cand in candidates:
+      if cand.lower() in c.lower():
+        return c
+  return None
+
+
+def clean_num(series):
+  return pd.to_numeric(
+      series.astype(str)
+      .str.replace(r"[^\d.]", "", regex=True)
+      .replace("", np.nan),
+      errors="coerce",
+  )
+
+
 @st.cache_data
-def load_clean_data():
-    df = pd.read_csv('ملف المشروع.csv')
-    df['Price'] = pd.to_numeric(df['Price'].astype(str).str.replace(',', '', regex=False), errors='coerce')
-    df['Area'] = pd.to_numeric(df['Area'].astype(str).str.replace(',', '', regex=False), errors='coerce')
-    df = df.dropna(subset=['Price', 'Area', 'City', 'Type'])
-    df = df[(df['Price'] >= 200000) & (df['Area'] >= 25)].copy()
-    df['Price_Per_Sqm'] = df['Price'] / df['Area']
-    df = df[(df['Price_Per_Sqm'] >= 3500) & (df['Price_Per_Sqm'] <= 120000)].reset_index(drop=True)
-    return df
+def load_and_prepare_data():
+  df = pd.read_csv("ملف المشروع.csv")
 
-df = load_clean_data()
+  price_col = find_col(
+      df, ["price", "السعر", "السعر المطلوب", "amount", "total_price"]
+  )
+  area_col = find_col(
+      df, ["area", "المساحة", "المساحة بالمتر مربع", "sqm", "size"]
+  )
+  city_col = find_col(
+      df, ["city", "region", "المنطقة", "المدينة", "المنطقة / المدينة"]
+  )
+  type_col = find_col(
+      df, ["type", "property_type", "نوع العقار", "نوع الوحدة المطلوبة"]
+  )
+  rooms_col = find_col(
+      df, ["rooms", "bedrooms", "عدد الغرف", "الغرف", "عدد غرف النوم"]
+  )
+  baths_col = find_col(
+      df, ["bathrooms", "baths", "عدد الحمامات", "الحمامات"]
+  )
 
-def build_market_summary(user_text):
-    # استخراج ملخص لأشهر المناطق من الداتا عشان البوت يجاوب على أي ميزانية أو منطقة بالأرقام الحقيقية
-    top_cities = df.groupby('City').agg(
-        listings=('Price', 'count'),
-        median_pps=('Price_Per_Sqm', 'median'),
-        median_price=('Price', 'median')
-    ).sort_values('listings', ascending=False).head(15).round(0).to_dict(orient='index')
-    return json.dumps(top_cities, ensure_ascii=False)
+  work = pd.DataFrame()
+  work["Price"] = clean_num(df[price_col]) if price_col else np.nan
+  work["Area"] = clean_num(df[area_col]) if area_col else np.nan
+  work["City"] = (
+      df[city_col].astype(str).str.strip() if city_col else "غير محدد"
+  )
+  work["Type"] = (
+      df[type_col].astype(str).str.strip() if type_col else "Apartment"
+  )
+  work["Rooms"] = clean_num(df[rooms_col]).fillna(3) if rooms_col else 3.0
+  work["Baths"] = clean_num(df[baths_col]).fillna(2) if baths_col else 2.0
 
-client = genai.Client()
+  work = work.dropna(subset=["Price", "Area"])
+  work = work[(work["Price"] >= 150000) & (work["Area"] >= 20)].copy()
+  work["Price_Per_Sqm"] = work["Price"] / work["Area"]
+  work = work[
+      (work["Price_Per_Sqm"] >= 2500) & (work["Price_Per_Sqm"] <= 200000)
+  ].reset_index(drop=True)
+  return work
+
+
+df = load_and_prepare_data()
+
+
+@st.cache_resource
+def train_pricing_model(data):
+  if len(data) < 15:
+    return None, None, None
+  features = pd.get_dummies(
+      data[["Area", "Rooms", "Baths", "City", "Type"]],
+      columns=["City", "Type"],
+      drop_first=False,
+  )
+  model = RandomForestRegressor(
+      n_estimators=80, random_state=42, n_jobs=-1
+  )
+  model.fit(features, data["Price"])
+  return model, list(features.columns), data
+
+
+model, feature_cols, train_df = train_pricing_model(df)
+
+
+def predict_fair_price(area, rooms, baths, city, prop_type):
+  city_df = df[df["City"] == city]
+  type_city_df = city_df[city_df["Type"] == prop_type]
+  base_subset = (
+      type_city_df if len(type_city_df) >= 3 else (city_df if len(city_df) >= 3 else df)
+  )
+  med_pps = float(base_subset["Price_Per_Sqm"].median())
+
+  if model is not None and feature_cols is not None:
+    row = pd.DataFrame(0.0, index=[0], columns=feature_cols)
+    if "Area" in row.columns:
+      row.at[0, "Area"] = float(area)
+    if "Rooms" in row.columns:
+      row.at[0, "Rooms"] = float(rooms)
+    if "Baths" in row.columns:
+      row.at[0, "Baths"] = float(baths)
+    city_key = f"City_{city}"
+    type_key = f"Type_{prop_type}"
+    if city_key in row.columns:
+      row.at[0, city_key] = 1.0
+    if type_key in row.columns:
+      row.at[0, type_key] = 1.0
+    ml_price = float(model.predict(row)[0])
+    fair_price = 0.6 * ml_price + 0.4 * (med_pps * area)
+  else:
+    fair_price = med_pps * area
+
+  fair_pps = fair_price / max(area, 1)
+  low_bound = fair_price * 0.90
+  high_bound = fair_price * 1.10
+  return fair_price, fair_pps, low_bound, high_bound
+
+
+def get_gemini_client():
+  api_key = ""
+  if "GEMINI_API_KEY" in st.secrets:
+    api_key = str(st.secrets["GEMINI_API_KEY"]).strip()
+  elif os.environ.get("GEMINI_API_KEY"):
+    api_key = str(os.environ["GEMINI_API_KEY"]).strip()
+
+  if not api_key:
+    raise ValueError(
+        "مفتاح GEMINI_API_KEY غير مضبوط في Secrets. أضيفيه في App settings ->"
+        " Secrets ثم أعيدي تشغيل التطبيق."
+    )
+  return genai.Client(api_key=api_key)
+
 
 SYSTEM_INSTRUCTION = """
-أنت المستشار العقاري الذكي لمشروع SEDA في السوق المصري، تتحدث بالعامية المصرية بأسلوب ودود واحترافي (مثل: يا أهلاً بيك يا فندم / يا باشا، منور!).
-مهمتك مساعدة المشتري أو المستثمر سواء سأل عن ميزانية استثمارية أو تقييم سعر عقار معين بناءً على بيانات السوق الحقيقية المرفقة لك.
-قواعد مهمة:
-1. لا تخترع أرقاماً من عندك؛ اعتمد على إحصائيات السوق المرفقة في الرسالة.
-2. نظّم ردك في نقاط واضحة (ترشيحات المناطق/الكمبوندات أو تقييم السعر العادل للمتر)، واختم بنصيحة عقارية عملية.
+أنت المستشار العقاري الذكي لمشروع SEDA في السوق العقاري المصري، تتحدث بالعامية المصرية بأسلوب ودود واحترافي وواضح.
+مهمتك مساعدة العملاء في تقييم الأسعار، ترشيح المناطق والوحدات حسب الميزانية، وتقديم نصائح استثمارية واقعية بناءً على إحصائيات السوق المرفقة.
+نظّم إجابتك في نقاط واضحة واختم بنصيحة عملية مختصرة.
 """
 
-st.subheader("🤖 المستشار العقاري الذكي - SEDA")
 
-if "messages" not in st.session_state:
+def ask_advisor(prompt_text):
+  client = get_gemini_client()
+  top_cities = (
+      df.groupby("City")
+      .agg(
+          count=("Price", "count"),
+          median_price=("Price", "median"),
+          median_pps=("Price_Per_Sqm", "median"),
+      )
+      .sort_values("count", ascending=False)
+      .head(12)
+      .round(0)
+      .to_dict(orient="index")
+  )
+  context = json.dumps(top_cities, ensure_ascii=False)
+  full_prompt = (
+      f"إحصائيات السوق العقاري المصري (وسيط السعر ووسيط سعر المتر):\n{context}\n\n"
+      f"سؤال العميل: {prompt_text}"
+  )
+
+  last_err = None
+  for model_name in ["gemini-2.5-flash", "gemini-flash-latest"]:
+    for _ in range(2):
+      try:
+        resp = client.models.generate_content(
+            model=model_name,
+            contents=full_prompt,
+            config={
+                "system_instruction": SYSTEM_INSTRUCTION,
+                "temperature": 0.4,
+            },
+        )
+        if resp and resp.text:
+          return resp.text
+      except Exception as e:
+        last_err = e
+        time.sleep(1.2)
+  raise last_err
+
+
+# --- Header & Tabs ---
+st.title("منصة التسعير والترشيحات والاستشارات العقارية الذكية EG")
+st.caption(
+    "مؤشرات السوق • حاسبة التسعير الفوري • محرك الترشيحات حسب الميزانية •"
+    " المستشار العقاري الذكي"
+)
+
+tab1, tab2, tab3, tab4 = st.tabs([
+    "📊 مؤشرات السوق",
+    "🧮 حاسبة التسعير الفوري",
+    "🎯 الترشيحات حسب الميزانية",
+    "🤖 المستشار العقاري الذكي",
+])
+
+with tab1:
+  c1, c2, c3 = st.columns(3)
+  c1.metric("عدد الوحدات المحللة", f"{len(df):,}")
+  c2.metric("متوسط سعر المتر", f"{df['Price_Per_Sqm'].mean():,.0f} EGP/m²")
+  c3.metric("متوسط سعر الوحدة", f"{df['Price'].mean():,.0f} EGP")
+
+  st.subheader("أبرز المناطق حسب عدد الوحدات ومتوسط سعر المتر")
+  city_summary = (
+      df.groupby("City")
+      .agg(
+          عدد_الوحدات=("Price", "count"),
+          متوسط_سعر_المتر=("Price_Per_Sqm", "mean"),
+          متوسط_السعر=("Price", "mean"),
+      )
+      .sort_values("عدد_الوحدات", ascending=False)
+      .head(15)
+  )
+  st.bar_chart(city_summary["متوسط_سعر_المتر"])
+  st.dataframe(city_summary.round(0), use_container_width=True)
+
+with tab2:
+  st.subheader("حاسبة التسعير الفوري وتقييم السعر العادل")
+  col1, col2, col3 = st.columns(3)
+  with col1:
+    prop_type = st.selectbox(
+        "نوع العقار", sorted(df["Type"].unique().tolist())
+    )
+    city = st.selectbox(
+        "المنطقة / المدينة", sorted(df["City"].unique().tolist())
+    )
+    finishing = st.selectbox(
+        "مستوى التشطيب", ["تشطيب كامل", "نصف تشطيب", "بدون تشطيب"]
+    )
+  with col2:
+    area = st.number_input(
+        "المساحة (متر مربع)", min_value=25, max_value=2000, value=120, step=5
+    )
+    rooms = st.number_input("عدد الغرف", min_value=1, max_value=15, value=3)
+    floor = st.number_input("الدور / الطابق", min_value=0, max_value=50, value=2)
+  with col3:
+    payment = st.selectbox(
+        "طريقة الدفع", ["كاش", "تقسيط", "كاش أو تقسيط"]
+    )
+    baths = st.number_input(
+        "عدد الحمامات", min_value=1, max_value=10, value=2
+    )
+    delivery = st.selectbox(
+        "مرحلة الاستلام", ["استلام فوري", "خلال سنة", "تحت الإنشاء"]
+    )
+
+  asking_price = st.number_input(
+      "السعر المطلوب للبيع (جنيه مصري) - اختياري",
+      min_value=0,
+      value=0,
+      step=100000,
+  )
+
+  if st.button("احسب السعر العادل وقيم الصفقة", type="primary"):
+    fair_p, fair_pps, low_p, high_p = predict_fair_price(
+        area, rooms, baths, city, prop_type
+    )
+    m1, m2, m3 = st.columns(3)
+    m1.metric("السعر العادل المقدر", f"{fair_p:,.0f} EGP")
+    m2.metric("سعر المتر العادل", f"{fair_pps:,.0f} EGP/m²")
+    m3.metric("النطاق السعري العادل", f"{low_p/1e6:.2f}M - {high_p/1e6:.2f}M")
+
+    if asking_price > 0:
+      diff_pct = ((asking_price - fair_p) / fair_p) * 100
+      if diff_pct <= -10:
+        st.success(
+            f"السعر المطلوب أقل من السعر العادل بحوالي {abs(diff_pct):.1f}% —"
+            " صفقة جيدة جداً."
+        )
+      elif diff_pct <= 10:
+        st.info(
+            f"السعر المطلوب قريب جداً من السعر العادل (فرق {diff_pct:+.1f}%)."
+        )
+      else:
+        st.warning(
+            f"السعر المطلوب أعلى من السعر العادل بحوالي {diff_pct:.1f}% —"
+            " يُنصح بالتفاوض."
+        )
+
+with tab3:
+  st.subheader("اكتشف أفضل المناطق والصفقات المناسبة لميزانيتك")
+  b_col1, b_col2, b_col3 = st.columns(3)
+  budget = b_col1.number_input(
+      "الميزانية المتاحة (جنيه)",
+      min_value=200000,
+      max_value=100000000,
+      value=4000000,
+      step=250000,
+  )
+  target_type = b_col2.selectbox(
+      "نوع الوحدة المطلوبة",
+      ["الكل"] + sorted(df["Type"].unique().tolist()),
+      key="rec_type",
+  )
+  min_area = b_col3.number_input(
+      "الحد الأدنى للمساحة (م²)", min_value=20, max_value=1000, value=90, step=10
+  )
+
+  if st.button("رشّح لي أفضل المناطق والوحدات"):
+    filtered = df[
+        (df["Price"] <= budget * 1.05) & (df["Area"] >= min_area)
+    ].copy()
+    if target_type != "الكل":
+      filtered = filtered[filtered["Type"] == target_type]
+
+    if filtered.empty:
+      st.warning(
+          "لا توجد وحدات مطابقة بنفس الشروط حالياً؛ جرّب زيادة الميزانية أو"
+          " تقليل الحد الأدنى للمساحة."
+      )
+    else:
+      recs = (
+          filtered.groupby("City")
+          .agg(
+              الوحدات_المتاحة=("Price", "count"),
+              متوسط_السعر=("Price", "mean"),
+              متوسط_المساحة=("Area", "mean"),
+              متوسط_سعر_المتر=("Price_Per_Sqm", "mean"),
+          )
+          .sort_values("الوحدات_المتاحة", ascending=False)
+          .head(10)
+      )
+      st.dataframe(recs.round(0), use_container_width=True)
+
+with tab4:
+  st.subheader("🤖 المستشار العقاري الذكي - SEDA")
+  if "messages" not in st.session_state:
     st.session_state.messages = []
 
-# عرض المحادثات السابقة
-for msg in st.session_state.messages:
+  for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
-        st.markdown(f"<div dir='rtl' style='text-align: right;'>{msg['content']}</div>", unsafe_allow_html=True)
+      st.markdown(
+          f"<div dir='rtl' style='text-align: right;'>{msg['content']}</div>",
+          unsafe_allow_html=True,
+      )
 
-# خانة كتابة الرسالة تحت زي ChatGPT
-if prompt := st.chat_input("اكتب سؤالك هنا... مثلاً: معايا 4000000 جنيه إيه اقتراحك ليا للاستثمار؟"):
-    st.session_state.messages.append({"role": "user", "content": prompt})
+  if user_q := st.chat_input(
+      "اكتب سؤالك هنا... مثلاً: معايا 4000000 جنيه إيه اقتراحك ليا للاستثمار؟"
+  ):
+    st.session_state.messages.append({"role": "user", "content": user_q})
     with st.chat_message("user"):
-        st.markdown(f"<div dir='rtl' style='text-align: right;'>{prompt}</div>", unsafe_allow_html=True)
+      st.markdown(
+          f"<div dir='rtl' style='text-align: right;'>{user_q}</div>",
+          unsafe_allow_html=True,
+      )
 
     with st.chat_message("assistant"):
-        with st.spinner("جاري تحليل السوق العقاري..."):
-            market_context = build_market_summary(prompt)
-            full_prompt = f"إحصائيات السوق المصري لأبرز المناطق (وسيط سعر المتر ووسيط السعر بالجنيه):\n{market_context}\n\nسؤال المستخدم: {prompt}"
-            response = client.models.generate_content(
-                model="gemini-3.5-flash-lite",
-                contents=full_prompt,
-                config={"system_instruction": SYSTEM_INSTRUCTION, "temperature": 0.4}
-            )
-            reply = response.text
-            st.markdown(f"<div dir='rtl' style='text-align: right;'>{reply}</div>", unsafe_allow_html=True)
-            st.session_state.messages.append({"role": "assistant", "content": reply})
+      with st.spinner("جاري تحليل السوق العقاري..."):
+        try:
+          reply = ask_advisor(user_q)
+          st.markdown(
+              f"<div dir='rtl' style='text-align: right;'>{reply}</div>",
+              unsafe_allow_html=True,
+          )
+          st.session_state.messages.append(
+              {"role": "assistant", "content": reply}
+          )
+        except Exception as e:
+          st.error(f"حدثت مشكلة أثناء توليد الرد: {e}")
