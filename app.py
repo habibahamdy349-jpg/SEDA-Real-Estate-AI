@@ -199,7 +199,7 @@ def ask_advisor(prompt_text):
   )
 
   last_err = None
-  for model_name in ["gemini-2.5-flash", "gemini-flash-latest"]:
+  for model_name in ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]:
     for _ in range(2):
       try:
         resp = client.models.generate_content(
