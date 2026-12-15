@@ -48,6 +48,15 @@ def clean_num(series):
   )
 
 
+def safe_options(series):
+  vals = [
+      str(v).strip()
+      for v in series.dropna().unique()
+      if str(v).strip() and str(v).strip().lower() not in ("nan", "none", "null")
+  ]
+  return sorted(set(vals))
+
+
 @st.cache_data
 def load_and_prepare_data():
   df = pd.read_csv("ملف المشروع.csv")
@@ -245,14 +254,13 @@ with tab1:
 
 with tab2:
   st.subheader("حاسبة التسعير الفوري وتقييم السعر العادل")
+  type_opts = safe_options(df["Type"]) or ["Apartment"]
+  city_opts = safe_options(df["City"]) or ["Cairo"]
+
   col1, col2, col3 = st.columns(3)
   with col1:
-    prop_type = st.selectbox(
-        "نوع العقار", sorted(df["Type"].unique().tolist())
-    )
-    city = st.selectbox(
-        "المنطقة / المدينة", sorted(df["City"].unique().tolist())
-    )
+    prop_type = st.selectbox("نوع العقار", type_opts)
+    city = st.selectbox("المنطقة / المدينة", city_opts)
     finishing = st.selectbox(
         "مستوى التشطيب", ["تشطيب كامل", "نصف تشطيب", "بدون تشطيب"]
     )
@@ -308,6 +316,7 @@ with tab2:
 
 with tab3:
   st.subheader("اكتشف أفضل المناطق والصفقات المناسبة لميزانيتك")
+  rec_type_opts = ["الكل"] + safe_options(df["Type"])
   b_col1, b_col2, b_col3 = st.columns(3)
   budget = b_col1.number_input(
       "الميزانية المتاحة (جنيه)",
@@ -317,9 +326,7 @@ with tab3:
       step=250000,
   )
   target_type = b_col2.selectbox(
-      "نوع الوحدة المطلوبة",
-      ["الكل"] + sorted(df["Type"].unique().tolist()),
-      key="rec_type",
+      "نوع الوحدة المطلوبة", rec_type_opts, key="rec_type"
   )
   min_area = b_col3.number_input(
       "الحد الأدنى للمساحة (م²)", min_value=20, max_value=1000, value=90, step=10
