@@ -421,7 +421,7 @@ with tab2:
         city_count,
     ) = predict_fair_price(area, rooms, baths, city, prop_type)
 
-   furniture_cost = (
+    furniture_cost = (
         area * FURNITURE_RATE_PER_SQM[furniture_type]
         if finishing == "تشطيب كامل"
         else 0
